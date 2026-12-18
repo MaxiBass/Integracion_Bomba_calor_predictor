@@ -2,7 +2,8 @@
 Integración bomba_calor_predictor para Home Assistant.
 
 Registra:
-  - Coordinator (SGD cada 5 min), en `entry.runtime_data`
+  - Coordinator (aprende cada 5 min: por SGD, o por mínimos cuadrados
+    recursivos si hay sensor de aire), en `entry.runtime_data`
   - Plataforma sensor (6 entidades, sin dispositivo: ver DECISIONES §R.5)
   - Servicios: reset_modelo, set_learning_rate (en async_setup, como pide
     HA: existen aunque la entrada no esté cargada y entonces dan un error

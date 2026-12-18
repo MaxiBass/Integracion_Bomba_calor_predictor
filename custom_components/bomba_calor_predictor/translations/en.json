@@ -10,6 +10,8 @@
           "sensor_modo": "Heat pump mode select",
           "switch_bomba": "Heat pump switch",
           "number_setpoint": "Target temperature (setpoint)",
+          "sensor_t_ext": "Outdoor air temperature (optional)",
+          "sensor_compresor": "Compressor running (optional)",
           "modo_silent_value": "Silent mode value (e.g. Silent_heat)",
           "modo_boost_value": "Boost mode value (e.g. Boost_heat)",
           "learning_rate": "SGD learning rate (default 0.0001)"
@@ -17,7 +19,9 @@
         "data_description": {
           "modo_silent_value": "Exactly as the mode select publishes it, including case and underscores: if it does not match, the Silent model never learns.",
           "modo_boost_value": "Exactly as the mode select publishes it, including case and underscores: if it does not match, the Boost model never learns.",
-          "learning_rate": "Between 0.000001 and 0.001. Suggested: 0.0005 to start, 0.0002 to refine, 0.00005 for maintenance."
+          "learning_rate": "Only for the model without air (SGD). Between 0.000001 and 0.001. Suggested: 0.0005 to start, 0.0002 to refine, 0.00005 for maintenance.",
+          "sensor_t_ext": "With it the model takes the air into account (in Silent the heat pump draws less the hotter it is) and learns by recursive least squares instead of SGD. Prefer a weather station over the heat pump's own probe: when stopped and in the sun it reads several degrees too high. Empty, it keeps using only the water.",
+          "sensor_compresor": "A binary_sensor that is on while the compressor runs (for example, frequency > 0). With it, the model only learns after 10 minutes of compressor running: the switch being on does not mean the compressor is running."
         }
       }
     },
@@ -39,6 +43,8 @@
           "sensor_modo": "Heat pump mode select",
           "switch_bomba": "Heat pump switch",
           "number_setpoint": "Target temperature (setpoint)",
+          "sensor_t_ext": "Outdoor air temperature (optional)",
+          "sensor_compresor": "Compressor running (optional)",
           "modo_silent_value": "Silent mode value (e.g. Silent_heat)",
           "modo_boost_value": "Boost mode value (e.g. Boost_heat)",
           "learning_rate": "SGD learning rate"
@@ -46,7 +52,9 @@
         "data_description": {
           "modo_silent_value": "Exactly as the mode select publishes it, including case and underscores: if it does not match, the Silent model never learns.",
           "modo_boost_value": "Exactly as the mode select publishes it, including case and underscores: if it does not match, the Boost model never learns.",
-          "learning_rate": "Between 0.000001 and 0.001. Suggested: 0.0005 to start, 0.0002 to refine, 0.00005 for maintenance."
+          "learning_rate": "Only for the model without air (SGD). Between 0.000001 and 0.001. Suggested: 0.0005 to start, 0.0002 to refine, 0.00005 for maintenance.",
+          "sensor_t_ext": "With it the model takes the air into account (in Silent the heat pump draws less the hotter it is) and learns by recursive least squares instead of SGD. Prefer a weather station over the heat pump's own probe: when stopped and in the sun it reads several degrees too high. Empty, it keeps using only the water.",
+          "sensor_compresor": "A binary_sensor that is on while the compressor runs (for example, frequency > 0). With it, the model only learns after 10 minutes of compressor running: the switch being on does not mean the compressor is running."
         }
       }
     },
@@ -57,11 +65,11 @@
   "services": {
     "reset_modelo": {
       "name": "Reset model",
-      "description": "Resets the W0 and W2 weights of both modes (Silent and Boost) to the SC984 manufacturer values."
+      "description": "Resets the weights of both modes (Silent and Boost) to the SC984 manufacturer values and forgets what was learned with the air."
     },
     "set_learning_rate": {
       "name": "Change learning rate",
-      "description": "Adjusts the SGD learning rate on the fly, without reloading the integration, and stores it in the options.",
+      "description": "Adjusts the learning rate of the SGD (the model without an air sensor) on the fly, without reloading the integration, and stores it in the options.",
       "fields": {
         "learning_rate": {
           "name": "Learning rate",

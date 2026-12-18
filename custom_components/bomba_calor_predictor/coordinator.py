@@ -1,10 +1,10 @@
 """
-Coordinator: logica SGD y persistencia del modelo.
+Coordinator: aprendizaje y persistencia del modelo.
 Se ejecuta cada UPDATE_INTERVAL_MINUTES minutos.
 
-Modelo: consumo = w0 + w2*T_agua  (2 parametros)
-T_ext eliminada: la bomba opera solo en verano (25-35 C exterior),
-rango donde el COP es estable y T_ext no aporta poder predictivo real.
+Sin sensor de aire: consumo = w0 + w2*T_agua, por SGD (como hasta la 1.1.2).
+Con sensor de aire: consumo = w0 + w2*T_agua + w1*(T_aire - 30), por mínimos
+cuadrados recursivos (modelo.py; por qué, en DECISIONES §R.8).
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
+from . import modelo
 from .const import (
     DOMAIN,
     STORAGE_KEY,
@@ -43,10 +44,15 @@ from .const import (
     CONF_LEARNING_RATE,
     CONF_MODO_SILENT,
     CONF_MODO_BOOST,
+    CONF_SENSOR_COMPRESOR,
+    CONF_SENSOR_T_EXT,
     DEFAULT_LEARNING_RATE,
     MAX_LEARNING_RATE,
     MIN_LEARNING_RATE,
     RETRASO_GUARDADO,
+    METODO_MCR,
+    METODO_SGD,
+    T_AIRE_REF,
 )
 
 MODOS = ("silent", "boost")
@@ -81,6 +87,16 @@ def _get_potencia_w(hass: HomeAssistant, entity_id: str) -> float | None:
     return valor
 
 
+def _rango_valido(rango: object) -> bool:
+    try:
+        return all(
+            len(rango[clave]) == 2 and all(math.isfinite(float(v)) for v in rango[clave])  # type: ignore[index]
+            for clave in ("t_agua", "t_aire")
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _minutos_desde_cambio(estado: State | None) -> float:
     """Minutos desde que la entidad cambió de estado por última vez.
 
@@ -113,6 +129,13 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
         self._predictions: dict = {"silent": None, "boost": None}
         self._errors: dict = {"silent": None, "boost": None}
         self._last_trained: dict = {"silent": None, "boost": None}
+        # Con sensor de aire: estado del filtro y temperaturas ya aprendidas,
+        # por modo (modelo.py).
+        self._filtros: dict = {}
+        self._rangos: dict = {}
+        # Último aire válido y el que se usó en la última predicción.
+        self._ultimo_t_aire: float | None = None
+        self._t_aire_usada: float | None = None
         # Hay muestras aprendidas que aún no están en disco.
         self._sin_guardar = False
         # Por qué aprendió o no en la última lectura (para el diagnóstico).
@@ -121,6 +144,14 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
     @property
     def config(self) -> dict:
         return self._config
+
+    @property
+    def usa_aire(self) -> bool:
+        return bool(self._config.get(CONF_SENSOR_T_EXT))
+
+    @property
+    def metodo(self) -> str:
+        return METODO_MCR if self.usa_aire else METODO_SGD
 
     async def async_load(self) -> None:
         """Carga pesos desde .storage o inicializa con priors."""
@@ -135,6 +166,14 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
                 modo: {**PRIORS[modo], **(guardados.get(modo) or {})} for modo in MODOS
             }
             self._samples = {modo: int(muestras.get(modo, 0)) for modo in MODOS}
+            # Un estado del filtro que no cuadre se descarta: se rehace desde
+            # los pesos la próxima vez que haga falta.
+            filtros = data.get("kalman") or {}
+            self._filtros = {
+                modo: filtros[modo] for modo in MODOS if modelo.estado_valido(filtros.get(modo))
+            }
+            rangos = data.get("rango") or {}
+            self._rangos = {modo: rangos[modo] for modo in MODOS if _rango_valido(rangos.get(modo))}
             _LOGGER.info("Modelo cargado desde storage: %s muestras", self._samples)
         else:
             self._weights = {
@@ -146,7 +185,12 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
     def _datos(self) -> dict:
         """Lo que se guarda en disco (lo llama el Store al escribir)."""
         self._sin_guardar = False
-        return {"weights": self._weights, "samples": self._samples}
+        return {
+            "weights": self._weights,
+            "samples": self._samples,
+            "kalman": self._filtros,
+            "rango": self._rangos,
+        }
 
     async def async_guardar_pendiente(self) -> None:
         """Al descargar la entrada: escribe ya lo que esté pendiente.
@@ -157,13 +201,42 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
         if self._sin_guardar:
             await self._store.async_save(self._datos())
 
-    def _calcular_predicciones(self, t_agua: float) -> None:
-        """Predicciones para AMBOS modos: consumo = w0 + w2*T_agua."""
+    def _filtro(self, modo: str) -> dict:
+        """Estado del filtro del modo; si no lo hay (recién añadido el aire, o
+        tras aprender por SGD), parte de los pesos actuales."""
+        if modo not in self._filtros:
+            self._filtros[modo] = modelo.estado_inicial(self._weights[modo])
+        return self._filtros[modo]
+
+    def _t_aire_para_predecir(self, t_aire: float | None) -> float:
+        """Con el sensor sin valor se usa el último conocido (y, si no hay
+        ninguno desde que arrancó HA, la referencia de 30 °C)."""
+        if t_aire is not None:
+            self._ultimo_t_aire = t_aire
+        elif self._ultimo_t_aire is not None:
+            t_aire = self._ultimo_t_aire
+        else:
+            t_aire = T_AIRE_REF
+        return t_aire
+
+    def _calcular_predicciones(self, t_agua: float, t_aire: float | None = None) -> None:
+        """Predicciones para AMBOS modos."""
+        if self.usa_aire:
+            self._t_aire_usada = self._t_aire_para_predecir(t_aire)
         for modo_key in MODOS:
-            w = self._weights[modo_key]
-            pred = w["w0"] + w["w2"] * t_agua
+            if self.usa_aire:
+                pred = modelo.predecir(
+                    self._filtro(modo_key), t_agua, self._t_aire_usada, self._rangos.get(modo_key)
+                )
+            else:
+                w = self._weights[modo_key]
+                pred = w["w0"] + w["w2"] * t_agua
             pred = _clamp(pred, CLAMP[modo_key]["min"], CLAMP[modo_key]["max"])
             self._predictions[modo_key] = round(pred, 1)
+
+    def _leer_t_aire(self) -> float | None:
+        entidad = self._config.get(CONF_SENSOR_T_EXT)
+        return _get_float(self.hass, entidad) if entidad else None
 
     def _snapshot(self) -> dict:
         return {
@@ -171,6 +244,8 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
             "errors":      dict(self._errors),
             "samples":     dict(self._samples),
             "weights":     {k: dict(v) for k, v in self._weights.items()},
+            "metodo":      self.metodo,
+            "t_aire":      self._t_aire_usada if self.usa_aire else None,
         }
 
     @callback
@@ -185,7 +260,7 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
         t_agua = _get_float(self.hass, self._config[CONF_SENSOR_T_AGUA])
         if t_agua is None:
             return
-        self._calcular_predicciones(t_agua)
+        self._calcular_predicciones(t_agua, self._leer_t_aire())
         self.async_set_updated_data(self._snapshot())
 
     async def _async_update_data(self) -> dict:
@@ -198,6 +273,7 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
         # la bomba está modulando cerca de ella, y no se entrena (antes se
         # suponían 28 °C y se aprendía igualmente).
         setpoint = _get_float(self.hass, cfg[CONF_NUMBER_SETPOINT])
+        t_aire   = self._leer_t_aire()
 
         estado_bomba = self.hass.states.get(cfg[CONF_SWITCH_BOMBA])
         estado_modo  = self.hass.states.get(cfg[CONF_SENSOR_MODO])
@@ -217,8 +293,18 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
         minutos_bomba = _minutos_desde_cambio(estado_bomba) if bomba_on else 0.0
         minutos_modo = _minutos_desde_cambio(estado_modo) if modo_activo else 0.0
 
+        # Compresor (opcional): el interruptor encendido no quiere decir que
+        # el compresor gire. Arranca 1-2 min después y su consumo sube durante
+        # ~5 min; también puede parar y volver a arrancar con el interruptor
+        # encendido (en verano pasó 4 veces a mitad de sesión), y esas
+        # muestras de arranque movían el SGD ~100 W cada una (DECISIONES §R.8).
+        entidad_compresor = cfg.get(CONF_SENSOR_COMPRESOR)
+        estado_compresor = self.hass.states.get(entidad_compresor) if entidad_compresor else None
+        compresor_on = bool(estado_compresor and estado_compresor.state == "on")
+        minutos_compresor = _minutos_desde_cambio(estado_compresor) if compresor_on else 0.0
+
         if t_agua is not None:
-            self._calcular_predicciones(t_agua)
+            self._calcular_predicciones(t_agua, t_aire)
 
         # El error solo tiene sentido en el modo que está funcionando: el del
         # otro se quedaba con el valor de la última vez que estuvo activo.
@@ -244,16 +330,28 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
             "bomba_estable": minutos_bomba >= MIN_TIEMPO_ESTABLE_MINUTOS,
             "modo_estable": minutos_modo >= MIN_TIEMPO_ESTABLE_MINUTOS,
         }
+        if self.usa_aire:
+            condiciones["t_aire_valida"] = t_aire is not None
+        if entidad_compresor:
+            condiciones["compresor_en_marcha"] = compresor_on
+            condiciones["compresor_estable"] = minutos_compresor >= MIN_TIEMPO_ESTABLE_MINUTOS
         can_train = all(condiciones.values())
         self.entrenamiento = {
             "can_train": can_train,
             "modo": modo_activo,
+            "metodo": self.metodo,
             "minutos_bomba": round(minutos_bomba, 1),
             "minutos_modo": round(minutos_modo, 1),
             "condiciones": condiciones,
         }
+        if entidad_compresor:
+            self.entrenamiento["minutos_compresor"] = round(minutos_compresor, 1)
+        if self.usa_aire:
+            self.entrenamiento["t_aire"] = t_aire
 
-        if can_train:
+        if can_train and self.usa_aire:
+            self._aprender_filtro(modo_activo, consumo, t_agua, t_aire, minutos_bomba, minutos_modo)
+        elif can_train:
             # Acotada también aquí: una entrada guardada con una tasa de antes
             # de bajar el máximo (§R.7) no debe hacer diverger el modelo.
             lr = _clamp(
@@ -271,6 +369,9 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
 
             self._samples[modo_activo] = min(self._samples[modo_activo] + 1, 999999)
             self._last_trained[modo_activo] = dt_util.utcnow()
+            # El filtro ya no corresponde a estos pesos: si vuelve el aire,
+            # se rehace desde ellos (conservando la pendiente del aire, w1).
+            self._filtros.pop(modo_activo, None)
 
             _LOGGER.debug(
                 "SGD %s muestra #%d | T_agua=%.1f | "
@@ -292,6 +393,37 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
 
         return self._snapshot()
 
+    def _aprender_filtro(
+        self,
+        modo: str,
+        consumo: float,
+        t_agua: float,
+        t_aire: float,
+        minutos_bomba: float,
+        minutos_modo: float,
+    ) -> None:
+        """Una muestra por mínimos cuadrados recursivos (con aire)."""
+        resultado = modelo.aprender(self._filtro(modo), consumo, t_agua, t_aire)
+        if resultado is None:
+            _LOGGER.warning(
+                "Muestra %s descartada: el paso del filtro no es numéricamente válido "
+                "(T_agua=%.1f, T_aire=%.1f, consumo=%.0f W)", modo, t_agua, t_aire, consumo,
+            )
+            return
+        self._filtros[modo], error = resultado
+        self._weights[modo] = modelo.pesos(self._filtros[modo])
+        self._rangos[modo] = modelo.ampliar_rango(self._rangos.get(modo), t_agua, t_aire)
+        self._samples[modo] = min(self._samples[modo] + 1, 999999)
+        self._last_trained[modo] = dt_util.utcnow()
+        _LOGGER.debug(
+            "MCR %s muestra #%d | T_agua=%.1f T_aire=%.1f | Real=%.0fW Error=%.0fW | "
+            "estable_bomba=%.1fmin estable_modo=%.1fmin | W=%s",
+            modo, self._samples[modo], t_agua, t_aire, consumo, error,
+            minutos_bomba, minutos_modo, self._weights[modo],
+        )
+        self._sin_guardar = True
+        self._store.async_delay_save(self._datos, RETRASO_GUARDADO)
+
     async def async_reset_model(self) -> None:
         """Resetea pesos a los priors SC984."""
         self._weights = {
@@ -301,6 +433,8 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
         self._samples = {"silent": 0, "boost": 0}
         self._errors = {"silent": None, "boost": None}
         self._last_trained = {"silent": None, "boost": None}
+        self._filtros = {}
+        self._rangos = {}
         await self._store.async_save(self._datos())
         await self.async_refresh()
         _LOGGER.info("Modelo reseteado a priors SC984 (2 parametros)")
@@ -325,3 +459,11 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
     @property
     def last_trained(self) -> dict:
         return self._last_trained
+
+    @property
+    def filtros(self) -> dict:
+        return self._filtros
+
+    @property
+    def rangos(self) -> dict:
+        return self._rangos

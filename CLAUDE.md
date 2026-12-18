@@ -29,7 +29,9 @@ usan entity_id inventados.
 
 ```
 custom_components/bomba_calor_predictor/
-  coordinator.py  modelo SGD: lectura cada 5 min, condiciones de estabilidad, guardado
+  coordinator.py  lectura cada 5 min, condiciones de estabilidad, aprendizaje
+                  (SGD sin aire; con aire, modelo.py) y guardado
+  modelo.py       mínimos cuadrados recursivos con el aire (funciones puras)
   __init__.py     alta de la entrada (coordinator en runtime_data), servicios
                   (registrados en async_setup), learning rate en caliente
   sensor.py       los seis sensores (sin dispositivo, ver DECISIONES §R.5)
@@ -38,6 +40,7 @@ custom_components/bomba_calor_predictor/
   services.yaml, strings.json, translations/
   brand/          icono propio (HA 2026.9 lo lee de aquí)
 docs/DECISIONES.md     por qué es así; NO va en custom_components
+docs/analisis/         comprobaciones con datos de casa (comprobar_aire.py, §R.8)
 docs/icono/generar.py  dibuja brand/icon.png e icon@2x.png
 tests/test_bomba_calor_predictor.py
 ```

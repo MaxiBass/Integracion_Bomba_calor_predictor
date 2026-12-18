@@ -19,6 +19,8 @@ from .const import (
     CONF_LEARNING_RATE,
     CONF_MODO_SILENT,
     CONF_MODO_BOOST,
+    CONF_SENSOR_COMPRESOR,
+    CONF_SENSOR_T_EXT,
     DEFAULT_T_AGUA,
     DEFAULT_CONSUMO,
     DEFAULT_MODO,
@@ -38,6 +40,13 @@ ENTIDADES = {
     CONF_SENSOR_MODO: ["select", "input_select"],
     CONF_SWITCH_BOMBA: ["switch", "input_boolean"],
     CONF_NUMBER_SETPOINT: ["number", "input_number", "sensor"],
+}
+
+# Opcionales (v1.2.0), y de qué dominios pueden ser. Vacíos, la integración
+# funciona como antes: SGD con el agua y sin mirar el compresor.
+OPCIONALES = {
+    CONF_SENSOR_T_EXT: ["sensor", "input_number"],
+    CONF_SENSOR_COMPRESOR: ["binary_sensor", "input_boolean"],
 }
 
 VALORES_POR_DEFECTO = {
@@ -60,6 +69,13 @@ def _esquema(valores: dict[str, Any]) -> vol.Schema:
         )
         for clave, dominios in ENTIDADES.items()
     }
+    # Sin `default`: un campo opcional con valor por defecto no se puede
+    # dejar vacío. `suggested_value` solo lo rellena.
+    for clave, dominios in OPCIONALES.items():
+        sugerido = valores.get(clave) or None
+        campos[vol.Optional(clave, description={"suggested_value": sugerido})] = EntitySelector(
+            EntitySelectorConfig(domain=dominios)
+        )
     campos[vol.Required(CONF_MODO_SILENT, default=valores[CONF_MODO_SILENT])] = str
     campos[vol.Required(CONF_MODO_BOOST, default=valores[CONF_MODO_BOOST])] = str
     # El mismo rango que el servicio set_learning_rate.
@@ -70,12 +86,19 @@ def _esquema(valores: dict[str, Any]) -> vol.Schema:
 
 
 def _entidades_que_faltan(hass: HomeAssistant, datos: dict[str, Any]) -> dict[str, str]:
-    """Una entidad que no existe deja el modelo sin datos sin avisar: se rechaza."""
-    return {
+    """Una entidad que no existe deja el modelo sin datos sin avisar: se rechaza.
+    Las opcionales solo se comprueban si se rellenan."""
+    errores = {
         clave: "entity_not_found"
         for clave in ENTIDADES
         if not datos.get(clave) or hass.states.get(datos[clave]) is None
     }
+    errores |= {
+        clave: "entity_not_found"
+        for clave in OPCIONALES
+        if datos.get(clave) and hass.states.get(datos[clave]) is None
+    }
+    return errores
 
 
 class BombaCalorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -112,8 +135,8 @@ class BombaCalorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class BombaCalorOptionsFlow(config_entries.OptionsFlow):
-    """Permite cambiar cualquier entidad, los valores del modo y la learning
-    rate sin reinstalar (antes solo tres campos y sin comprobar nada)."""
+    """Permite cambiar cualquier entidad (también añadir o quitar las
+    opcionales), los valores del modo y la learning rate sin reinstalar."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
@@ -123,7 +146,11 @@ class BombaCalorOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             errors = _entidades_que_faltan(self.hass, user_input)
             if not errors:
-                return self.async_create_entry(title="", data=user_input)
+                # Un opcional que se deja vacío se guarda vacío: si no, el
+                # valor del alta (`data`) seguiría mandando y no se podría quitar.
+                return self.async_create_entry(
+                    title="", data={clave: "" for clave in OPCIONALES} | user_input
+                )
             valores |= user_input
 
         return self.async_show_form(

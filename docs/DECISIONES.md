@@ -23,6 +23,7 @@
 - En la versión posterior se redujo aún más el modelo a `consumo = w0 + w2 * T_agua`.
 - Motivo de eliminar `T_ext`: la bomba trabaja solo durante verano, aproximadamente con 25–35 °C exteriores; dentro de ese rango se consideró que el COP era suficientemente estable y que `T_ext` añadía poco valor predictivo frente al ruido y complejidad extra.
 - El modelo de dos parámetros converge más rápido y con menos ruido, a cambio de no capturar variaciones de consumo atribuibles a clima fuera del supuesto de operación estival.
+- **Revisado en la v1.2.0 (§R.8):** con los datos de casa, el aire sí pesa, y mucho, también en verano: en Silent el control de la bomba baja la frecuencia del compresor cuanto más calor hace. Con un sensor de aire, el modelo vuelve a tenerlo en cuenta, pero aprendido de otra forma (mínimos cuadrados recursivos): con el SGD no se aprovechaba.
 
 ### SGD con protecciones
 
@@ -237,7 +238,7 @@ También conviene consultar la traza de Home Assistant de la automatización de 
 
 ### Limitaciones del modelo
 
-- El modelo no incluye temperatura exterior; se asume operación estival con COP relativamente estable. Si se usa fuera de ese rango, puede perder precisión.
+- Sin sensor de aire, el modelo no incluye la temperatura exterior y se equivoca ~90 W de media antes de encender (§R.8). Con él, ~68 W; fuera de las temperaturas ya aprendidas no extrapola (usa el borde), así que en invierno la predicción no es fiable (no se usa: las automatizaciones exigen `temporada_de_verano`).
 - El modelo aprende solo muestras estables, por diseño. Si Boost dura siempre menos de 10 minutos, no generará muestras de entrenamiento aunque el cambio de modo funcione.
 - Tras reiniciar Home Assistant se descartan 10 minutos de potencial entrenamiento hasta que la bomba y el modo vuelvan a ser estables.
 - Los clamps limitan salidas por seguridad: pueden ocultar una deriva de pesos si el consumo real sale persistentemente fuera de los rangos configurados.
@@ -456,7 +457,9 @@ compensa en una integración que solo calcula.
   Silent/Boost», «BDC Muestras Silent/Boost».
 - La entrada es la versión 1; `data` con las claves del formulario y
   `options` con las que se cambien después (pisan a `data`). La de casa
-  tiene además `sensor_t_ext`, de la versión de tres parámetros: no molesta.
+  tiene además `sensor_t_ext`, de la versión de tres parámetros, que apunta
+  a la estación meteorológica: desde la v1.2.0 es el sensor de aire opcional
+  (§R.8), así que en casa se usa sin tocar nada.
 - El modelo se guarda en `.storage/bomba_calor_predictor_model` y **no se
   borra al quitar la integración**: al darla de alta de nuevo, recupera lo
   aprendido.
@@ -504,3 +507,130 @@ aprendido igual.
 - `hacs.json` pide HA ≥ 2025.2 (`AddConfigEntryEntitiesCallback`).
 - Las pruebas dan error (no «Todo OK») si se salta el bloque de HA.
 
+### R.8. Aire exterior y compresor (v1.2.0, 18/12/2026)
+
+Desde el 18/12/2026 la bomba va por RS485/Modbus (pasarela Elfin) y las
+opciones de la entrada apuntan a `switch.bomba_calor_rs485`,
+`select.bomba_calor_rs485_modo_combinado` y
+`number.bomba_calor_rs485_consigna_ajuste` (el modelo aprendido se
+conservó: 1138 muestras Silent y 148 Boost). El RS485 da además la
+frecuencia del compresor, el aire de la propia bomba, el agua con décimas y
+el estado. Se comprobó con los datos de casa qué sirve de todo eso antes de
+cambiar nada; el análisis se repite con `docs/analisis/comprobar_aire.py`.
+
+**Datos.** Estadísticas horarias del recorder del 22/06 al 05/10/2026: 127
+horas de 60 días con la bomba en Silent toda la hora (consumo mínimo
+> 900 W y máximo < 1700 W). Aire de la estación meteorológica, agua de
+Tuya (truncada). En Boost solo hubo 4 horas así: no da para comprobar nada.
+Y las dos pruebas por RS485 del 15 y 16/12 (estados cada 15–60 s).
+
+**Lo que se ve.** En Silent el consumo baja cuando sube el aire: ~1350 W
+con 26–27 °C y ~930 W con 36–39 °C, con el agua a 28–29 °C (correlación
+consumo–aire −0,73; consumo–agua −0,35, porque el agua sube con el aire,
++0,61). El control elige la frecuencia según el aire (en diciembre, 59 Hz
+con 9 °C y 70 Hz con 12–15 °C) y el consumo salta entre escalones (~1040,
+~1150 y ~1350 W), a veces dentro de la misma sesión: eso es lo que ningún
+modelo con estas entradas puede anticipar (el error que queda).
+
+**Resultado.** Predicción «antes de encender»: cada día con lo aprendido
+hasta el anterior, que es lo que usa el umbral de encendido (120 horas,
+tras 5 días de arranque):
+
+| Modelo | Error medio | RMSE | Horas con error > 150 W (el margen de subida) |
+|---|---|---|---|
+| SGD de la 1.1.2 (agua), tasa 0,0002 o 0,0005 | 90 W | 124 W | 24 % |
+| SGD con el aire añadido (w1 desde 0) | 85 W | 121 W | 24 % |
+| Mínimos cuadrados recursivos solo con el agua | 89 W | 113 W | 22 % |
+| **Mínimos cuadrados recursivos con agua y aire (1.2.0)** | **68 W** | **83 W** | **4 %** |
+| Referencia: regresión con todo lo anterior, agua y aire | 69 W | 85 W | 5 % |
+
+Con el código de la integración (con el tope de extrapolación de abajo),
+67,5 W y 4 %. La mejora sale de juntar las dos cosas: el aire solo no sirve
+con el SGD y el método solo no sirve sin el aire.
+
+**Por qué el SGD no aprovecha el aire.** Con las temperaturas sin centrar,
+cada muestra corrige `lr·(1 + T²)` de su error: el 15 % con 0,0002 y el
+36 % con 0,0005. El modelo se limita a seguir la última media hora de
+consumo, y el `w2` aprendido (13,09) no es una pendiente sino «nivel / T»
+(la regresión solo con el agua da −23 W/°C). Separar el efecto del aire del
+del agua, que suben juntos, necesita un estimador que tenga en cuenta esa
+correlación: mínimos cuadrados.
+
+**Robustez.** Una muestra de arranque del compresor (500 W con el modelo
+ya aprendido) mueve la predicción −104 W con el SGD a 0,0002 y −254 W a
+0,0005; con el filtro, −12 W. En verano hubo 4 paradas del compresor a
+mitad de sesión (29/06, 01/07, 08/07 y 28/09).
+
+**Parámetros (`const.py`).** Ruido de 30 a 120 W y desviación inicial de
+100 a 400 W dan 64–66 W: el resultado no depende de ellos. El olvido sí
+importa entre temporadas: sin olvido, 69 W, y el estado de final del verano
+sirve para empezar el siguiente (62 W en sus 10 primeros días); con deriva
+de los pesos (ruido de proceso) mejoraba dentro de la temporada (64 W) pero
+olvidaba julio y empezaba el verano siguiente con 81 W. Con 0,9995 por
+muestra (memoria de ~2000 muestras, unas dos temporadas): 68 W y 66 W, y no
+se vuelve rígido con los años.
+
+**Fuera del verano.** La recta del verano no vale: con 12 °C de aire y
+13,8 °C de agua predeciría ~2000 W y el 16/12 consumió ~1020 W. Por eso, al
+predecir, cada temperatura se acota a lo ya aprendido ± 2 °C (con lo de
+este verano daría ~1320 W: mal, pero acotado). En invierno no se usa (las
+automatizaciones exigen `temporada_de_verano`). Si aprende alguna muestra
+de invierno en una prueba, no estropea el verano: con 2 a 36 muestras a
+12 °C, el error sobre las horas del verano queda en 70–81 W.
+
+**El aire de la propia bomba no sirve para predecir con ella parada.** Al
+sol marca hasta 6–7 °C más que la estación (16/12 de 12 a 14 h: 23 °C
+frente a 16–18 °C); de noche, nublado o con la bomba en marcha coinciden en
+±1 °C. La piscina enciende a mediodía, al sol: se usa la estación.
+
+**Compresor.** El 15 y el 16/12 arrancó 1–1,5 min después del interruptor
+y su consumo subió durante ~4,5 min más (a 59 Hz: 292 → 516 → 853 →
+1035 W). La espera de 10 min desde el interruptor ya cubre eso; lo que no
+cubría son las paradas y rearranques con el interruptor encendido.
+
+**Décimas del agua.** Tuya truncaba (27,9 → 27): lo aprendido tiene un
+sesgo medio de −0,5 °C, que son 4–7 W de predicción, y el modelo nuevo lo
+corrige solo al aprender. Las comparaciones con la consigna (entera) dan
+lo mismo truncando. No hizo falta nada.
+
+**Qué se cambió.**
+- Sensor de aire opcional, con la clave `sensor_t_ext` de la versión de
+  tres parámetros (§R.6): en casa ya apunta a la estación, así que al
+  actualizar se usa sin tocar nada. Con él, `modelo.py` (mínimos cuadrados
+  recursivos con olvido, entradas centradas en 27 °C de agua y 30 °C de
+  aire) arranca desde los pesos del SGD con la misma predicción y la
+  pendiente del aire a 0, y guarda su estado (`kalman`: pesos centrados y
+  covarianza) y las temperaturas aprendidas (`rango`) en el mismo fichero
+  del modelo. Atributos nuevos de la predicción: `metodo`, `w1_t_aire`,
+  `t_aire`. Con el aire sin valor no aprende y predice con el último
+  conocido. La learning rate solo vale sin aire.
+- Sensor de compresor opcional (`sensor_compresor`, un binary_sensor
+  encendido mientras gira; en casa,
+  `binary_sensor.bomba_calor_rs485_compresor_en_marcha`): solo aprende
+  con el compresor en marcha 10 minutos seguidos. Se configura en Opciones.
+- Quitar el aire en Opciones vuelve al SGD desde el modelo con 30 °C de
+  aire, sin saltos; volver a ponerlo recupera la pendiente. Un opcional
+  vacío se guarda vacío en `options`, para que pise el valor del alta.
+- `reset_modelo` olvida también el filtro y el rango.
+- Valores por defecto del alta: las entidades RS485 de casa.
+
+**Descartado.**
+- El aire en el SGD, y una corrección por tramos de aire sobre el SGD
+  (86–89 W): no mejoran (arriba).
+- La potencia por tensión × corriente y el COP: el medidor ya da el
+  consumo, y no hay caudal para calcular el calor.
+- Contar ciclos cortos del compresor: es vigilancia, no predicción; mejor
+  un `history_stats` de `binary_sensor.bomba_calor_rs485_compresor_en_marcha`
+  en el HA que dentro de esta integración.
+- La frecuencia como entrada del modelo: al decidir si encender, aún no se
+  sabe cuál elegirá el control.
+
+**Pendiente.**
+- Verlo en real el verano de 2027 (`sensor.bdc_error_prediccion_silent`) y
+  repetir `docs/analisis/comprobar_aire.py` con esos datos, cambiando el
+  agua de Tuya por la RS485.
+- Con la frecuencia del RS485 de un verano, ver qué decide los escalones
+  de consumo en Silent (aire, agua frente a consigna, tiempo en marcha).
+- Boost: 4 horas en 2026. Con frecuencia fija, el aire puede pesar al
+  revés que en Silent; el filtro lo aprende desde cero (pendiente 0).
+- Eco (nivel 1 del RS485) no tiene modelo.

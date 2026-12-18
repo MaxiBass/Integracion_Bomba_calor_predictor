@@ -22,6 +22,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import BombaCalorConfigEntry
+from .const import METODO_MCR
 from .coordinator import BombaCalorCoordinator
 
 
@@ -80,13 +81,20 @@ class BdcPredictionSensor(_BdcSensor):
 
     @property
     def extra_state_attributes(self) -> dict:
-        w = self.coordinator.data["weights"].get(self._modo, {})
-        return {
+        datos = self.coordinator.data
+        w = datos["weights"].get(self._modo, {})
+        atributos = {
             "w0_base":   w.get("w0"),
             "w2_t_agua": w.get("w2"),
-            "muestras":  self.coordinator.data["samples"].get(self._modo, 0),
+            "muestras":  datos["samples"].get(self._modo, 0),
             "modelo":    "consumo = w0 + w2 * T_agua",
+            "metodo":    datos.get("metodo"),
         }
+        if datos.get("metodo") == METODO_MCR:
+            atributos["w1_t_aire"] = w.get("w1", 0.0)
+            atributos["t_aire"] = datos.get("t_aire")
+            atributos["modelo"] = "consumo = w0 + w2 * T_agua + w1 * (T_aire - 30)"
+        return atributos
 
 
 class BdcErrorSensor(_BdcSensor):

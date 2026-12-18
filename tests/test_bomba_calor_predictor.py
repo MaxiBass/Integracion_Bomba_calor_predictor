@@ -4,8 +4,8 @@
 
 Arrancan un Home Assistant real (el del venv) en un directorio temporal, con
 la integración enlazada en `custom_components/`. Las entidades de las que
-lee (temperatura del agua, consumo, modo, interruptor y consigna) son
-estados puestos a mano, y el reloj del coordinator es falso para poder
+lee (temperatura del agua, consumo, modo, interruptor, consigna y, opcionales,
+aire exterior y compresor en marcha) son estados puestos a mano, y el reloj del coordinator es falso para poder
 simular los 10 minutos de estabilidad sin esperarlos: los cambios de estado
 se fechan con ese mismo reloj.
 
@@ -35,6 +35,9 @@ CONSUMO = "sensor.consumo_bomba"
 MODO = "select.modo_bomba"
 BOMBA = "switch.bomba_calor"
 CONSIGNA = "number.consigna_agua"
+AIRE = "sensor.aire_exterior"
+COMPRESOR = "binary_sensor.compresor_bomba"
+OPCIONALES = {"sensor_t_ext", "sensor_compresor"}
 
 DATOS_ALTA = {
     "sensor_t_agua": T_AGUA,
@@ -106,6 +109,9 @@ def test_manifest_y_traducciones() -> None:
     comprobar(claves(es) == claves(en), "es.json y en.json tienen las mismas claves")
     comprobar(es == cadenas, "strings.json coincide con es.json")
     comprobar(es != en, "en.json no es una copia de es.json")
+    for paso in (es["config"]["step"]["user"], es["options"]["step"]["init"]):
+        comprobar(OPCIONALES <= set(paso["data"]) and OPCIONALES <= set(paso.get("data_description", {})),
+                  "el aire y el compresor tienen etiqueta y explicación en el alta y en las opciones")
 
     from PIL import Image
 
@@ -243,6 +249,8 @@ async def _recorrido(directorio: Path) -> None:
     ctx.poner(MODO, "Silent_heat", options=["Silent_heat", "Boost_heat", "Auto_heat"])
     ctx.poner(BOMBA, "on")
     ctx.poner(CONSIGNA, 30)
+    ctx.poner(AIRE, 30.0, unit_of_measurement="°C")
+    ctx.poner(COMPRESOR, "on")
 
     try:
         await _paso("alta", _alta(ctx))
@@ -256,6 +264,8 @@ async def _recorrido(directorio: Path) -> None:
                 ("servicios", _servicios),
                 ("opciones", _opciones),
                 ("diagnóstico", _diagnostico),
+                ("aire", _aire),
+                ("compresor", _compresor),
                 ("recarga", _recarga),
             ):
                 await _paso(nombre, funcion(ctx))
@@ -557,23 +567,23 @@ async def _opciones(ctx: Contexto) -> None:
     print("\n  · opciones")
     flujo = await hass.config_entries.options.async_init(entrada.entry_id)
     campos = {str(k) for k in flujo["data_schema"].schema}
-    comprobar(campos == set(DATOS_ALTA),
-              f"se pueden cambiar todas las entidades y los valores del modo, no solo tres {sorted(campos)}")
+    comprobar(campos == set(DATOS_ALTA) | OPCIONALES,
+              f"se pueden cambiar todas las entidades, los valores del modo y el aire y el compresor (opcionales) {sorted(campos)}")
     actuales = {**entrada.data, **entrada.options}
 
     comprobar(await _rechaza(hass.config_entries.options.async_configure(
-        flujo["flow_id"], {k: actuales[k] for k in campos} | {"sensor_t_agua": "sensor.no_existe"}
+        flujo["flow_id"], {k: actuales[k] for k in campos if k in actuales} | {"sensor_t_agua": "sensor.no_existe"}
     )), "una entidad que no existe se rechaza")
     if not hass.config_entries.options.async_progress_by_handler(entrada.entry_id):
         flujo = await hass.config_entries.options.async_init(entrada.entry_id)
     comprobar(await _rechaza(hass.config_entries.options.async_configure(
-        flujo["flow_id"], {k: actuales[k] for k in campos} | {"learning_rate": 0}
+        flujo["flow_id"], {k: actuales[k] for k in campos if k in actuales} | {"learning_rate": 0}
     )), "una learning rate de 0 se rechaza")
     if not hass.config_entries.options.async_progress_by_handler(entrada.entry_id):
         flujo = await hass.config_entries.options.async_init(entrada.entry_id)
 
     fin = await hass.config_entries.options.async_configure(
-        flujo["flow_id"], {k: actuales[k] for k in campos} | {"sensor_t_agua": T_AGUA_2}
+        flujo["flow_id"], {k: actuales[k] for k in campos if k in actuales} | {"sensor_t_agua": T_AGUA_2}
     )
     await hass.async_block_till_done()
     comprobar(fin.get("type") == "create_entry", f"un cambio válido se guarda ({fin.get('type')})")
@@ -603,6 +613,216 @@ async def _diagnostico(ctx: Contexto) -> None:
               "y el estado de cada entidad de origen, con cuándo cambió")
     comprobar("training" in diag and "can_train" in diag["training"],
               "y si ahora mismo aprendería y por qué no (lo que se buscaba en el incidente de Boost)")
+
+
+async def _cambiar_opciones(ctx: Contexto, **cambios):
+    """Guarda las opciones con estos cambios (None = dejar el campo vacío).
+    Devuelve el resultado del formulario, o None si no admite los datos."""
+    from homeassistant.data_entry_flow import InvalidData
+
+    hass, entrada = ctx.hass, ctx.entrada
+    flujo = await hass.config_entries.options.async_init(entrada.entry_id)
+    campos = {str(k) for k in flujo["data_schema"].schema}
+    actuales = {**entrada.data, **entrada.options}
+    datos = {k: actuales[k] for k in campos if actuales.get(k) not in (None, "")}
+    for clave, valor in cambios.items():
+        if valor is None:
+            datos.pop(clave, None)
+        else:
+            datos[clave] = valor
+    try:
+        fin = await hass.config_entries.options.async_configure(flujo["flow_id"], datos)
+    except InvalidData:
+        hass.config_entries.options.async_abort(flujo["flow_id"])
+        return None
+    await hass.async_block_till_done()
+    if fin.get("type") == "form":
+        hass.config_entries.options.async_abort(flujo["flow_id"])
+    return fin
+
+
+async def _prediccion_en(ctx: Contexto, t_agua: float, t_aire: float) -> float:
+    """La predicción Silent con ese agua y ese aire, con la bomba apagada (no aprende)."""
+    ctx.poner(BOMBA, "off")
+    ctx.poner(T_AGUA_2, t_agua, unit_of_measurement="°C")
+    ctx.poner(AIRE, t_aire, unit_of_measurement="°C")
+    await ctx.ciclo(5)
+    return float(ctx.estado("prediccion_silent").state)
+
+
+def _consumo_real(t_agua: float, t_aire: float) -> float:
+    """La bomba simulada: como en casa en verano, gasta menos cuanto más calor hace
+    (el control baja la frecuencia del compresor) y algo más con el agua más caliente."""
+    return 1100 + 8 * (t_agua - 27) - 38 * (t_aire - 30)
+
+
+async def _aire(ctx: Contexto) -> None:
+    hass, entrada = ctx.hass, ctx.entrada
+    print("\n  · temperatura del aire: mínimos cuadrados recursivos")
+    fichero = ctx.directorio / ".storage" / "bomba_calor_predictor_model"
+
+    # El modelo de casa el 18/12/2026 (aprendido por SGD), con la bomba apagada.
+    ctx.poner(BOMBA, "off")
+    ctx.poner(T_AGUA_2, 26.0, unit_of_measurement="°C")
+    fichero.write_text(json.dumps({"version": 1, "minor_version": 1, "key": "bomba_calor_predictor_model", "data": {
+        "weights": {"silent": {"w0": 950.5975, "w2": 13.093791}, "boost": {"w0": 1899.6197, "w2": 3.876011}},
+        "samples": {"silent": 1138, "boost": 148}}}), "utf-8")
+    await hass.config_entries.async_reload(entrada.entry_id)
+    await hass.async_block_till_done()
+    antes = ctx.estado("prediccion_silent").state
+    comprobar(antes == "1291.0", f"con el modelo de casa predice 1291 W con el agua a 26 °C ({antes})")
+
+    rechazo = await _cambiar_opciones(ctx, sensor_t_ext="sensor.no_existe")
+    comprobar(rechazo is None or bool(rechazo.get("errors")), "un sensor de aire que no existe se rechaza")
+    fin = await _cambiar_opciones(ctx, sensor_t_ext=AIRE)
+    comprobar(fin is not None and fin.get("type") == "create_entry", "el aire se añade desde las opciones")
+    if fin is None or fin.get("type") != "create_entry":
+        return
+    estado = ctx.estado("prediccion_silent")
+    comprobar(estado.state == "1291.0",
+              f"al añadir el aire la predicción no salta: parte de lo aprendido, con la pendiente del aire a 0 ({estado.state})")
+    comprobar(estado.attributes.get("metodo") == "mínimos cuadrados recursivos"
+              and estado.attributes.get("w1_t_aire") == 0.0,
+              f"y lo dice en los atributos ({estado.attributes.get('metodo')}, w1 {estado.attributes.get('w1_t_aire')})")
+
+    # Ocho sesiones de una hora con distinto agua y aire, 12 muestras cada una.
+    ctx.poner(CONSIGNA, 36)
+    ruido = [15, -10, 5, -20, 10, 0, -5, 20, -15, 10, -5, 5]
+    inicio = ctx.muestras["silent"]
+    for t_agua, t_aire in [(26, 27), (26, 33), (28, 29), (28, 36), (30, 31), (30, 26), (27, 38), (29, 28)]:
+        ctx.poner(BOMBA, "on")
+        ctx.poner(T_AGUA_2, t_agua, unit_of_measurement="°C")
+        ctx.poner(AIRE, t_aire, unit_of_measurement="°C")
+        ctx.poner(CONSUMO, _consumo_real(t_agua, t_aire) + ruido[0], unit_of_measurement="W")
+        await ctx.ciclo(11)
+        for r in ruido[1:]:
+            ctx.poner(CONSUMO, _consumo_real(t_agua, t_aire) + r, unit_of_measurement="W")
+            await ctx.ciclo(5)
+        ctx.poner(BOMBA, "off")
+    aprendidas = ctx.muestras["silent"] - inicio
+    comprobar(aprendidas == 96, f"aprende las 96 muestras ({aprendidas})")
+    atributos = ctx.estado("prediccion_silent").attributes
+    w1, w2 = atributos.get("w1_t_aire"), atributos.get("w2_t_agua")
+    comprobar(w1 is not None and abs(w1 + 38) < 3 and abs(w2 - 8) < 4,
+              f"encuentra el efecto del aire (−38 W/°C) y el del agua (+8 W/°C) en una tarde ({w1}, {w2})")
+    p_27_30 = await _prediccion_en(ctx, 27, 30)
+    p_28_36 = await _prediccion_en(ctx, 28, 36)
+    comprobar(abs(p_27_30 - 1100) < 10 and abs(p_28_36 - 880) < 15,
+              f"y predice bien: {p_27_30} W con 27/30 °C (real 1100) y {p_28_36} W con 28/36 °C (real 880)")
+
+    # Una muestra mala (el compresor arrancando: 500 W) apenas mueve el modelo.
+    ctx.poner(T_AGUA_2, 27.0, unit_of_measurement="°C")
+    ctx.poner(AIRE, 30.0, unit_of_measurement="°C")
+    ctx.poner(BOMBA, "on")
+    ctx.poner(CONSUMO, 500, unit_of_measurement="W")
+    n = ctx.muestras["silent"]
+    await ctx.ciclo(11)
+    comprobar(ctx.muestras["silent"] == n + 1, "la muestra mala se aprende (no hay nada que la distinga)")
+    despues = await _prediccion_en(ctx, 27, 30)
+    comprobar(abs(despues - p_27_30) < 30,
+              f"una muestra mala de 500 W mueve la predicción {despues - p_27_30:+.1f} W (con el SGD de casa, ~−100 W)")
+
+    # Sin aire no aprende, pero sigue prediciendo con el último valor.
+    ctx.poner(CONSUMO, _consumo_real(27, 30), unit_of_measurement="W")
+    ctx.poner(T_AGUA_2, 27.0, unit_of_measurement="°C")
+    ctx.poner(AIRE, 30.0, unit_of_measurement="°C")
+    ctx.poner(BOMBA, "on")
+    await ctx.ciclo(11)
+    n = ctx.muestras["silent"]
+    ctx.poner(AIRE, "unavailable")
+    await ctx.ciclo(5)
+    prediccion = ctx.estado("prediccion_silent").state
+    comprobar(ctx.muestras["silent"] == n and ctx.coord.entrenamiento["condiciones"].get("t_aire_valida") is False,
+              "con el aire sin valor no aprende")
+    comprobar(prediccion not in ("unknown", "unavailable"), f"pero sigue prediciendo con el último aire conocido ({prediccion})")
+
+    # Fuera de lo aprendido (aire 26–38 °C) no extrapola: usa el borde, con 2 °C de margen.
+    a24 = await _prediccion_en(ctx, 27, 24)
+    a10 = await _prediccion_en(ctx, 27, 10)
+    a25 = await _prediccion_en(ctx, 27, 25)
+    comprobar(a10 == a24 and a25 != a24,
+              f"con el aire a 10 °C predice lo mismo que a 24 °C, sin extrapolar la recta del verano ({a10}, {a24}, {a25})")
+
+    # Se guarda y se recupera tal cual.
+    a36 = await _prediccion_en(ctx, 27, 36)
+    await hass.config_entries.async_reload(entrada.entry_id)
+    await hass.async_block_till_done()
+    guardado = json.loads(fichero.read_text("utf-8"))["data"]
+    estado_filtro = (guardado.get("kalman") or {}).get("silent") or {}
+    comprobar(len(estado_filtro.get("b", [])) == 3 and len(estado_filtro.get("P", [])) == 3 and "silent" in guardado.get("rango", {}),
+              "guarda el estado del filtro (pesos y covarianza) y el rango aprendido")
+    tras_recarga = await _prediccion_en(ctx, 27, 36)
+    comprobar(tras_recarga == a36, f"y tras recargar predice lo mismo ({tras_recarga}, antes {a36})")
+
+    diagnostics = importar("diagnostics")
+    diag = await diagnostics.async_get_config_entry_diagnostics(hass, entrada)
+    json.dumps(diag, default=str)
+    comprobar(diag["model"].get("metodo") == "mínimos cuadrados recursivos" and "silent" in diag["model"].get("kalman", {})
+              and AIRE in diag["sources"],
+              "el diagnóstico trae el método, el estado del filtro y el sensor de aire")
+
+    # Quitar el aire vuelve al SGD sin saltos, y ponerlo otra vez recupera la pendiente.
+    fin = await _cambiar_opciones(ctx, sensor_t_ext=None)
+    comprobar(fin is not None and fin.get("type") == "create_entry" and entrada.options.get("sensor_t_ext") == "",
+              "el aire se puede quitar desde las opciones (queda vacío aunque el alta lo tuviera)")
+    sin_aire = await _prediccion_en(ctx, 27, 36)
+    estado = ctx.estado("prediccion_silent")
+    comprobar(estado.attributes.get("metodo") == "SGD" and abs(sin_aire - p_27_30) < 15,
+              f"sin aire vuelve al SGD con lo aprendido a 30 °C de aire ({sin_aire} W, con aire a 30 °C {p_27_30})")
+    await _cambiar_opciones(ctx, sensor_t_ext=AIRE)
+    otra_vez = await _prediccion_en(ctx, 27, 36)
+    comprobar(otra_vez == a36, f"y al volver a poner el aire recupera su efecto ({otra_vez}, antes {a36})")
+
+    await hass.services.async_call(DOMINIO, "reset_modelo", {}, blocking=True)
+    await hass.async_block_till_done()
+    reseteado = await _prediccion_en(ctx, 26, 35)
+    guardado = json.loads(fichero.read_text("utf-8"))["data"]
+    comprobar(reseteado == 872.0 and not guardado.get("kalman") and not guardado.get("rango"),
+              f"reset_modelo vuelve a los priores y olvida el filtro y el rango ({reseteado})")
+    ctx.poner(CONSIGNA, 30)
+
+
+async def _compresor(ctx: Contexto) -> None:
+    print("\n  · compresor: aprende solo con el compresor en marcha y estable")
+    ctx.poner(COMPRESOR, "off")
+    rechazo = await _cambiar_opciones(ctx, sensor_compresor="binary_sensor.no_existe")
+    comprobar(rechazo is None or bool(rechazo.get("errors")), "un compresor que no existe se rechaza")
+    fin = await _cambiar_opciones(ctx, sensor_compresor=COMPRESOR)
+    comprobar(fin is not None and fin.get("type") == "create_entry", "el compresor se añade desde las opciones")
+    if fin is None or fin.get("type") != "create_entry":
+        return
+    ctx.poner(T_AGUA_2, 27.0, unit_of_measurement="°C")
+    ctx.poner(AIRE, 30.0, unit_of_measurement="°C")
+    ctx.poner(CONSUMO, 1100, unit_of_measurement="W")
+    ctx.poner(BOMBA, "on")
+    n = ctx.muestras["silent"]
+    await ctx.ciclo(11)
+    comprobar(ctx.muestras["silent"] == n
+              and ctx.coord.entrenamiento["condiciones"].get("compresor_en_marcha") is False,
+              "con el interruptor encendido pero el compresor parado no aprende")
+    ctx.poner(COMPRESOR, "on")
+    await ctx.ciclo(5)
+    comprobar(ctx.muestras["silent"] == n
+              and ctx.coord.entrenamiento["condiciones"].get("compresor_estable") is False,
+              "a los 5 minutos de arrancar el compresor aún no (el consumo sube durante ~5 min)")
+    await ctx.ciclo(6)
+    comprobar(ctx.muestras["silent"] == n + 1, f"a los 11 minutos sí ({ctx.muestras})")
+    ctx.reloj.avanzar(1)
+    ctx.poner(COMPRESOR, "off")
+    ctx.reloj.avanzar(1)
+    ctx.poner(COMPRESOR, "on")
+    await ctx.ciclo(3)
+    comprobar(ctx.muestras["silent"] == n + 1,
+              "si el compresor para y vuelve a arrancar entre dos lecturas, no aprende con el arranque")
+    ctx.poner(COMPRESOR, "unavailable")
+    await ctx.ciclo(11)
+    comprobar(ctx.muestras["silent"] == n + 1, "con el compresor sin valor tampoco")
+    ctx.poner(COMPRESOR, "on")
+    fin = await _cambiar_opciones(ctx, sensor_compresor=None)
+    antes = ctx.muestras["silent"]
+    await ctx.ciclo(5)
+    comprobar(fin is not None and ctx.muestras["silent"] > antes,
+              "sin el compresor configurado aprende como antes (con el interruptor)")
 
 
 async def _recarga(ctx: Contexto) -> None:

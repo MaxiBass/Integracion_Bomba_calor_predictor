@@ -5,12 +5,14 @@ STORAGE_KEY = "bomba_calor_predictor_model"
 STORAGE_VERSION = 1
 UPDATE_INTERVAL_MINUTES = 5
 
-# Modelo de 2 parametros:  consumo = w0 + w2*T_agua
-#
-# Se elimina w1*T_ext porque la bomba opera exclusivamente en verano
-# (25-35 C exterior), rango donde el COP es estable y T_ext no aporta
-# poder predictivo significativo adicional sobre T_agua.
-# El modelo reducido converge mas rapido y con menos ruido.
+# Sin sensor de aire: consumo = w0 + w2*T_agua, aprendido por SGD (como
+# hasta la v1.1.2).
+# Con sensor de aire (v1.2.0): consumo = w0 + w2*T_agua + w1*(T_aire - 30),
+# aprendido por mínimos cuadrados recursivos (modelo.py). En casa, en Silent,
+# el control de la bomba baja la frecuencia del compresor cuanto más calor
+# hace: ~1350 W con 26-27 °C de aire y ~930 W con 36-39 °C, con el agua igual
+# (DECISIONES §R.8). El w1 de los priores es 0 (no se incluye aquí para que
+# los pesos del SGD sigan siendo w0 y w2).
 PRIORS = {
     "silent": {
         "w0": 950.0,
@@ -55,6 +57,27 @@ MIN_CONSUMO_VALIDO = 200.0
 MARGEN_MODULACION = 1.0
 MIN_TIEMPO_ESTABLE_MINUTOS = 10
 
+# Mínimos cuadrados recursivos (con sensor de aire), DECISIONES §R.8.
+# Entradas centradas: [1, T_agua - 27, T_aire - 30]; así b0 es el consumo con
+# el agua a 27 °C y el aire a 30 °C, y los números quedan bien condicionados.
+T_AGUA_REF = 27.0
+T_AIRE_REF = 30.0
+# Ruido de una muestra (W): el consumo en Silent salta entre escalones de
+# frecuencia de ~100-250 W que el modelo no puede saber de antemano.
+MCR_RUIDO_W = 60.0
+# Olvido por muestra: memoria efectiva de ~2000 muestras (unas dos
+# temporadas en casa). Sin olvido el modelo se vuelve rígido con los años;
+# con más olvido persigue la última semana y empeora al empezar el verano.
+MCR_OLVIDO = 0.9995
+# Incertidumbre al empezar: consumo base (W), pendiente del agua y del aire (W/°C).
+MCR_SIGMA_INICIAL = (200.0, 30.0, 30.0)
+# Fuera de las temperaturas ya aprendidas no se extrapola la recta: se usa
+# el borde, con este margen (°C). El control de la bomba no es lineal fuera
+# del verano: en diciembre, con 9-15 °C de aire, gastaba ~1000-1050 W.
+MARGEN_EXTRAPOLACION = 2.0
+METODO_SGD = "SGD"
+METODO_MCR = "mínimos cuadrados recursivos"
+
 # Config Flow - claves
 CONF_SENSOR_T_AGUA   = "sensor_t_agua"
 CONF_SENSOR_CONSUMO  = "sensor_consumo"
@@ -64,12 +87,17 @@ CONF_NUMBER_SETPOINT = "number_setpoint"
 CONF_LEARNING_RATE   = "learning_rate"
 CONF_MODO_SILENT     = "modo_silent_value"
 CONF_MODO_BOOST      = "modo_boost_value"
+# Opcionales (v1.2.0). «sensor_t_ext» es el nombre que ya usaba la versión de
+# tres parámetros (la entrada de casa lo conserva en `data`, DECISIONES §R.6).
+CONF_SENSOR_T_EXT     = "sensor_t_ext"
+CONF_SENSOR_COMPRESOR = "sensor_compresor"
 
-# Valores por defecto entity_ids
+# Valores por defecto entity_ids (los de casa desde el 18/12/2026, con la
+# bomba por RS485; antes, los de localtuya)
 DEFAULT_T_AGUA   = "sensor.temperatura_del_agua_con_bomba_encendida"
 DEFAULT_CONSUMO  = "sensor.consumo_bomba_piscina"
-DEFAULT_MODO     = "select.modo"
-DEFAULT_BOMBA    = "switch.bomba_de_calor"
-DEFAULT_SETPOINT = "number.temperatura_deseada"
+DEFAULT_MODO     = "select.bomba_calor_rs485_modo_combinado"
+DEFAULT_BOMBA    = "switch.bomba_calor_rs485"
+DEFAULT_SETPOINT = "number.bomba_calor_rs485_consigna_ajuste"
 DEFAULT_SILENT_V = "Silent_heat"
 DEFAULT_BOOST_V  = "Boost_heat"

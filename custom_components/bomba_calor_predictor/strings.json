@@ -10,6 +10,8 @@
           "sensor_modo": "Select modo bomba de calor",
           "switch_bomba": "Switch bomba de calor",
           "number_setpoint": "Temperatura deseada (consigna)",
+          "sensor_t_ext": "Temperatura del aire exterior (opcional)",
+          "sensor_compresor": "Compresor en marcha (opcional)",
           "modo_silent_value": "Valor del modo Silencioso (ej: Silent_heat)",
           "modo_boost_value": "Valor del modo Boost (ej: Boost_heat)",
           "learning_rate": "Learning rate SGD (por defecto 0.0001)"
@@ -17,7 +19,9 @@
         "data_description": {
           "modo_silent_value": "Tal cual lo publica el select del modo, con mayúsculas y guiones: si no coincide exactamente, el modelo Silent no aprende nunca.",
           "modo_boost_value": "Tal cual lo publica el select del modo, con mayúsculas y guiones: si no coincide exactamente, el modelo Boost no aprende nunca.",
-          "learning_rate": "Entre 0.000001 y 0.001. Recomendado: 0.0005 al empezar, 0.0002 para refinar, 0.00005 en mantenimiento."
+          "learning_rate": "Solo para el modelo sin aire (SGD). Entre 0.000001 y 0.001. Recomendado: 0.0005 al empezar, 0.0002 para refinar, 0.00005 en mantenimiento.",
+          "sensor_t_ext": "Con ella el modelo tiene en cuenta el aire (en Silent la bomba gasta menos cuanto más calor hace) y aprende por mínimos cuadrados recursivos en vez de por SGD. Mejor la de una estación meteorológica que la sonda de la propia bomba: parada y al sol, la sonda marca varios grados de más. Vacío, sigue solo con el agua.",
+          "sensor_compresor": "Un binary_sensor encendido mientras gira el compresor (por ejemplo, frecuencia > 0). Con él solo aprende tras 10 minutos de compresor en marcha: el interruptor encendido no quiere decir que el compresor gire."
         }
       }
     },
@@ -39,6 +43,8 @@
           "sensor_modo": "Select modo bomba de calor",
           "switch_bomba": "Switch bomba de calor",
           "number_setpoint": "Temperatura deseada (consigna)",
+          "sensor_t_ext": "Temperatura del aire exterior (opcional)",
+          "sensor_compresor": "Compresor en marcha (opcional)",
           "modo_silent_value": "Valor del modo Silencioso (ej: Silent_heat)",
           "modo_boost_value": "Valor del modo Boost (ej: Boost_heat)",
           "learning_rate": "Learning rate SGD"
@@ -46,7 +52,9 @@
         "data_description": {
           "modo_silent_value": "Tal cual lo publica el select del modo, con mayúsculas y guiones: si no coincide exactamente, el modelo Silent no aprende nunca.",
           "modo_boost_value": "Tal cual lo publica el select del modo, con mayúsculas y guiones: si no coincide exactamente, el modelo Boost no aprende nunca.",
-          "learning_rate": "Entre 0.000001 y 0.001. Recomendado: 0.0005 al empezar, 0.0002 para refinar, 0.00005 en mantenimiento."
+          "learning_rate": "Solo para el modelo sin aire (SGD). Entre 0.000001 y 0.001. Recomendado: 0.0005 al empezar, 0.0002 para refinar, 0.00005 en mantenimiento.",
+          "sensor_t_ext": "Con ella el modelo tiene en cuenta el aire (en Silent la bomba gasta menos cuanto más calor hace) y aprende por mínimos cuadrados recursivos en vez de por SGD. Mejor la de una estación meteorológica que la sonda de la propia bomba: parada y al sol, la sonda marca varios grados de más. Vacío, sigue solo con el agua.",
+          "sensor_compresor": "Un binary_sensor encendido mientras gira el compresor (por ejemplo, frecuencia > 0). Con él solo aprende tras 10 minutos de compresor en marcha: el interruptor encendido no quiere decir que el compresor gire."
         }
       }
     },
@@ -57,11 +65,11 @@
   "services": {
     "reset_modelo": {
       "name": "Reset modelo",
-      "description": "Resetea los pesos W0 y W2 de ambos modos (Silent y Boost) a los valores del fabricante SC984."
+      "description": "Resetea los pesos de ambos modos (Silent y Boost) a los valores del fabricante SC984 y olvida lo aprendido con el aire."
     },
     "set_learning_rate": {
       "name": "Cambiar learning rate",
-      "description": "Ajusta la velocidad de aprendizaje del SGD en caliente, sin recargar la integración, y la guarda en las opciones.",
+      "description": "Ajusta la velocidad de aprendizaje del SGD (el modelo sin sensor de aire) en caliente, sin recargar la integración, y la guarda en las opciones.",
       "fields": {
         "learning_rate": {
           "name": "Learning rate",
