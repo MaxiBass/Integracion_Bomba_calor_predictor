@@ -41,7 +41,7 @@ sobrevive a reinicios. El modelo depende de lo que se configure:
 Servicios: `bomba_calor_predictor.reset_modelo` (vuelve a los valores del
 fabricante) y `bomba_calor_predictor.set_learning_rate` (cambia la
 velocidad de aprendizaje del SGD al momento; entre 0,000001 y 0,001; con
-aire no se usa).
+aire no se usa). A mano, solo los puede llamar un administrador.
 
 El consumo puede venir en W o en kW. El error de cada modo solo tiene valor
 mientras la bomba funciona en ese modo.

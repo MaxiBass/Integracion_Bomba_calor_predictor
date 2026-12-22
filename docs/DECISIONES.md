@@ -644,3 +644,9 @@ perdía todo lo aprendido en esa sesión. Las paradas limpias sí guardaban.
 
 Ahora hay un solo guardado pendiente cada vez: vence a los 10 min y escribe el
 modelo de ese momento, así que un corte pierde como mucho un par de muestras.
+
+### R.10. Servicios solo para administradores (v1.2.2, 22/12/2026)
+
+`reset_modelo` borra todo lo aprendido y lo podía llamar cualquier usuario de
+Home Assistant. Ahora él y `set_learning_rate` piden ser administrador. Las
+automatizaciones siguen igual: sus llamadas no llevan usuario.

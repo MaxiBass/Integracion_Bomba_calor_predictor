@@ -20,6 +20,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -78,9 +79,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         )
         _LOGGER.info("Learning rate cambiada a %s", lr)
 
-    hass.services.async_register(DOMAIN, SERVICE_RESET, handle_reset)
-    hass.services.async_register(
-        DOMAIN, SERVICE_SET_LR, handle_set_lr, schema=SERVICE_SET_LR_SCHEMA
+    # Solo administradores: borran o cambian lo aprendido. Las automatizaciones
+    # siguen igual (sus llamadas no llevan usuario).
+    async_register_admin_service(hass, DOMAIN, SERVICE_RESET, handle_reset)
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_SET_LR, handle_set_lr, schema=SERVICE_SET_LR_SCHEMA
     )
     return True
 

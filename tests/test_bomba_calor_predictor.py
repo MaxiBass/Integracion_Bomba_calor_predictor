@@ -551,7 +551,22 @@ async def _servicios(ctx: Contexto) -> None:
     comprobar(ctx.coord is coord and coord._config.get("learning_rate") == 0.0003,
               "y la aplica en caliente, sin recargar (recargar reinicia los 10 min de estabilidad)")
 
-    await hass.services.async_call(DOMINIO, "reset_modelo", {}, blocking=True)
+    from homeassistant.core import Context
+    from homeassistant.exceptions import Unauthorized
+
+    # (El primer usuario que se crea es el propietario.)
+    jefe = await hass.auth.async_create_user("Jefe", group_ids=["system-admin"])
+    normal = await hass.auth.async_create_user("Normal", group_ids=["system-users"])
+    muestras = dict(ctx.muestras)
+    negados = 0
+    for servicio, datos in (("reset_modelo", {}), ("set_learning_rate", {"learning_rate": 0.0009})):
+        try:
+            await hass.services.async_call(DOMINIO, servicio, datos, blocking=True, context=Context(user_id=normal.id))
+        except Unauthorized:
+            negados += 1
+    comprobar(negados == 2 and ctx.muestras == muestras and entrada.options.get("learning_rate") == 0.0003,
+              "un usuario sin permisos de administrador no puede borrar lo aprendido ni cambiar la tasa")
+    await hass.services.async_call(DOMINIO, "reset_modelo", {}, blocking=True, context=Context(user_id=jefe.id))
     await hass.async_block_till_done()
     pesos = ctx.coord.weights
     comprobar(ctx.muestras == {"silent": 0, "boost": 0} and pesos["silent"] == {"w0": 950.0, "w2": -3.0}
