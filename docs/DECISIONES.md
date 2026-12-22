@@ -634,3 +634,13 @@ lo mismo truncando. No hizo falta nada.
 - Boost: 4 horas en 2026. Con frecuencia fija, el aire puede pesar al
   revés que en Silent; el filtro lo aprende desde cero (pendiente 0).
 - Eco (nivel 1 del RS485) no tiene modelo.
+
+### R.9. Lo aprendido no llegaba al disco (v1.2.1, 22/12/2026)
+
+`async_delay_save` no se acumula: cada petición aplaza la pendiente. Con la
+bomba en marcha se aprende una muestra cada 5 min y el retraso es de 10, así
+que no se escribía hasta que la bomba dejaba de dar muestras. Un corte de luz
+perdía todo lo aprendido en esa sesión. Las paradas limpias sí guardaban.
+
+Ahora hay un solo guardado pendiente cada vez: vence a los 10 min y escribe el
+modelo de ese momento, así que un corte pierde como mucho un par de muestras.

@@ -136,7 +136,8 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
         # Último aire válido y el que se usó en la última predicción.
         self._ultimo_t_aire: float | None = None
         self._t_aire_usada: float | None = None
-        # Hay muestras aprendidas que aún no están en disco.
+        # Hay muestras aprendidas que aún no están en disco (y su guardado
+        # ya está pedido).
         self._sin_guardar = False
         # Por qué aprendió o no en la última lectura (para el diagnóstico).
         self.entrenamiento: dict = {}
@@ -191,6 +192,18 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
             "kalman": self._filtros,
             "rango": self._rangos,
         }
+
+    def _guardar_luego(self) -> None:
+        """Pide escribir el modelo al cabo de RETRASO_GUARDADO.
+
+        Un solo guardado pendiente cada vez: `async_delay_save` aplaza el que
+        ya hubiera, y aprendiendo cada 5 min no llegaba a vencer (DECISIONES
+        §R.9).
+        """
+        if self._sin_guardar:
+            return
+        self._sin_guardar = True
+        self._store.async_delay_save(self._datos, RETRASO_GUARDADO)
 
     async def async_guardar_pendiente(self) -> None:
         """Al descargar la entrada: escribe ya lo que esté pendiente.
@@ -383,8 +396,7 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
             )
 
             # Retrasado: no hace falta escribir en disco cada 5 minutos.
-            self._sin_guardar = True
-            self._store.async_delay_save(self._datos, RETRASO_GUARDADO)
+            self._guardar_luego()
         elif bomba_on and modo_activo is not None:
             _LOGGER.debug(
                 "SGD %s: muestra descartada (%s)",
@@ -421,8 +433,7 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
             modo, self._samples[modo], t_agua, t_aire, consumo, error,
             minutos_bomba, minutos_modo, self._weights[modo],
         )
-        self._sin_guardar = True
-        self._store.async_delay_save(self._datos, RETRASO_GUARDADO)
+        self._guardar_luego()
 
     async def async_reset_model(self) -> None:
         """Resetea pesos a los priors SC984."""

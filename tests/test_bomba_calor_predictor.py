@@ -266,6 +266,7 @@ async def _recorrido(directorio: Path) -> None:
                 ("diagnóstico", _diagnostico),
                 ("aire", _aire),
                 ("compresor", _compresor),
+                ("guardado", _guardado),
                 ("recarga", _recarga),
             ):
                 await _paso(nombre, funcion(ctx))
@@ -823,6 +824,38 @@ async def _compresor(ctx: Contexto) -> None:
     await ctx.ciclo(5)
     comprobar(fin is not None and ctx.muestras["silent"] > antes,
               "sin el compresor configurado aprende como antes (con el interruptor)")
+
+
+async def _guardado(ctx: Contexto) -> None:
+    print("\n  · guardado en disco mientras aprende sin parar")
+    coordinador = importar("coordinator")
+    fichero = ctx.directorio / ".storage" / "bomba_calor_predictor_model"
+    coord, retraso = ctx.coord, coordinador.RETRASO_GUARDADO
+    await coord._store.async_save(coord._datos())
+    al_empezar = coord._samples["silent"]
+
+    def en_disco() -> int:
+        return json.loads(fichero.read_text("utf-8"))["data"]["samples"]["silent"]
+
+    async def aprender(veces: int) -> None:
+        for _ in range(veces):
+            coord._samples["silent"] += 1
+            coord._guardar_luego()
+            await asyncio.sleep(0.05)
+
+    try:
+        coordinador.RETRASO_GUARDADO = 0.4
+        await aprender(4)
+        comprobar(en_disco() == al_empezar, "no escribe en cada muestra")
+        await aprender(12)
+        primera = en_disco()
+        comprobar(primera > al_empezar, f"pero escribe aunque no deje de aprender ({al_empezar} → {primera})")
+        await aprender(12)
+        comprobar(en_disco() > primera, "y sigue escribiendo con lo último")
+    finally:
+        coordinador.RETRASO_GUARDADO = retraso
+        coord._samples["silent"] = al_empezar
+        await coord._store.async_save(coord._datos())
 
 
 async def _recarga(ctx: Contexto) -> None:
