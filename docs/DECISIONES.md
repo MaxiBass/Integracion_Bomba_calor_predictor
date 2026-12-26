@@ -650,3 +650,18 @@ modelo de ese momento, así que un corte pierde como mucho un par de muestras.
 `reset_modelo` borra todo lo aprendido y lo podía llamar cualquier usuario de
 Home Assistant. Ahora él y `set_learning_rate` piden ser administrador. Las
 automatizaciones siguen igual: sus llamadas no llevan usuario.
+
+### R.11. El rango olvidaba el verano aprendido por SGD (v1.2.3)
+
+El SGD no guardaba con qué temperaturas había aprendido, así que la primera
+muestra con aire dejaba el rango en un solo punto y todo lo demás se
+recortaba a ese punto ± 2 °C (§R.8). El 26/12/2026, una muestra de Boost con
+12,9 °C de agua y 21,8 °C de aire dejó la predicción del verano en ~1740 W;
+las 5 horas completas de Boost del verano de 2026 gastaron 1990–2030 W.
+
+Ahora el rango de un modo que ya había aprendido por SGD empieza en el del
+verano de 2026 (`RANGO_SGD`: agua 25–32 °C, aire 26–39 °C), y al cargar un
+modelo de la 1.2.2 o anterior se le añade una vez (`rango_sgd` en el fichero).
+Con 28/33 °C, Boost pasa de 1743 a 2004 W; con el agua fría sigue en 1686 W.
+En Silent, repitiendo las 127 horas del verano, el error medio no cambia
+(69–70 W; 72 W con una muestra de invierno antes, con y sin el cambio).

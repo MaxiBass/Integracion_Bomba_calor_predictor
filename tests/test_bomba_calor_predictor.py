@@ -265,6 +265,7 @@ async def _recorrido(directorio: Path) -> None:
                 ("opciones", _opciones),
                 ("diagnóstico", _diagnostico),
                 ("aire", _aire),
+                ("rango", _rango_sgd),
                 ("compresor", _compresor),
                 ("guardado", _guardado),
                 ("recarga", _recarga),
@@ -796,6 +797,51 @@ async def _aire(ctx: Contexto) -> None:
     comprobar(reseteado == 872.0 and not guardado.get("kalman") and not guardado.get("rango"),
               f"reset_modelo vuelve a los priores y olvida el filtro y el rango ({reseteado})")
     ctx.poner(CONSIGNA, 30)
+
+
+async def _rango_sgd(ctx: Contexto) -> None:
+    """Una muestra suelta de invierno no debe recortar la predicción del verano."""
+    print("\n  · el rango cuenta con lo aprendido por SGD")
+    hass, entrada, modelo = ctx.hass, ctx.entrada, importar("modelo")
+    fichero = ctx.directorio / ".storage" / "bomba_calor_predictor_model"
+
+    async def cargar(datos: dict) -> None:
+        # Descargar antes de escribir: la descarga guarda lo pendiente.
+        await hass.config_entries.async_unload(entrada.entry_id)
+        fichero.write_text(json.dumps({"version": 1, "minor_version": 1, "key": "bomba_calor_predictor_model",
+                                       "data": datos}), "utf-8")
+        await hass.config_entries.async_setup(entrada.entry_id)
+        await hass.async_block_till_done()
+
+    # Casa el 26/12/2026: una muestra de Boost con 12,9 °C de agua y 21,8 °C de aire.
+    ctx.poner(BOMBA, "off")
+    pesos = {"silent": {"w0": 950.5975, "w2": 13.093791}, "boost": {"w0": 1899.6197, "w2": 3.876011}}
+    filtro, _ = modelo.aprender(modelo.estado_inicial(pesos["boost"]), 1696, 12.9, 21.8)
+    await cargar({"weights": {**pesos, "boost": modelo.pesos(filtro)}, "samples": {"silent": 1138, "boost": 149},
+                  "kalman": {"boost": filtro}, "rango": {"boost": {"t_agua": [12.9, 12.9], "t_aire": [21.8, 21.8]}}})
+    await _prediccion_en(ctx, 28, 33)
+    verano = float(ctx.estado("prediccion_boost").state)
+    comprobar(abs(verano - 2004) < 5, f"Boost con 28/33 °C predice como en verano ({verano} W; antes 1743, real ~2010)")
+    await _prediccion_en(ctx, 12.9, 13.9)
+    invierno = float(ctx.estado("prediccion_boost").state)
+    comprobar(abs(invierno - 1686) < 2, f"y con 12,9/13,9 °C no cambia ({invierno} W)")
+    silent = await _prediccion_en(ctx, 12.9, 13.9)
+    comprobar(abs(silent - 1119.5) < 1, f"Silent sin muestras con aire tampoco cambia ({silent} W)")
+
+    # Lo mismo cuando la primera muestra con aire llega con esta versión.
+    await cargar({"weights": pesos, "samples": {"silent": 1138, "boost": 148}, "rango_sgd": True})
+    ctx.poner(CONSIGNA, 30)
+    ctx.poner(T_AGUA_2, 13.0, unit_of_measurement="°C")
+    ctx.poner(AIRE, 14.0, unit_of_measurement="°C")
+    ctx.poner(CONSUMO, 1025, unit_of_measurement="W")
+    ctx.poner(BOMBA, "on")
+    await ctx.ciclo(11)
+    rango = ctx.coord.rangos.get("silent")
+    comprobar(rango == {"t_agua": [13.0, 32.0], "t_aire": [14.0, 39.0]},
+              f"la primera muestra amplía el rango del verano, no lo sustituye ({rango})")
+    ctx.poner(BOMBA, "off")
+    await hass.services.async_call(DOMINIO, "reset_modelo", {}, blocking=True)
+    await hass.async_block_till_done()
 
 
 async def _compresor(ctx: Contexto) -> None:

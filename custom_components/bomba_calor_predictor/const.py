@@ -75,6 +75,12 @@ MCR_SIGMA_INICIAL = (200.0, 30.0, 30.0)
 # el borde, con este margen (°C). El control de la bomba no es lineal fuera
 # del verano: en diciembre, con 9-15 °C de aire, gastaba ~1000-1050 W.
 MARGEN_EXTRAPOLACION = 2.0
+# Temperaturas con las que aprendió el SGD de casa (horas en Silent del
+# verano de 2026). El SGD no guardaba su rango: al pasar al filtro, la
+# primera muestra dejaba como «aprendidas» solo sus propias temperaturas. Una
+# sola muestra de Boost en diciembre (12,9 °C de agua, 21,8 °C de aire)
+# recortaba así la predicción del verano a ~1740 W, cuando gasta ~2010 W.
+RANGO_SGD = {"t_agua": [25.0, 32.0], "t_aire": [26.0, 39.0]}
 METODO_SGD = "SGD"
 METODO_MCR = "mínimos cuadrados recursivos"
 

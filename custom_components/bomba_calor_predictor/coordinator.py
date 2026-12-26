@@ -31,6 +31,7 @@ from .const import (
     STORAGE_VERSION,
     UPDATE_INTERVAL_MINUTES,
     PRIORS,
+    RANGO_SGD,
     CLAMP,
     WEIGHT_LIMITS,
     MIN_CONSUMO_VALIDO,
@@ -175,6 +176,14 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
             }
             rangos = data.get("rango") or {}
             self._rangos = {modo: rangos[modo] for modo in MODOS if _rango_valido(rangos.get(modo))}
+            if not data.get("rango_sgd"):
+                # Guardado por la 1.2.2 o anterior: al rango le falta lo que
+                # el modo ya había aprendido por SGD. Solo una vez.
+                self._rangos = {
+                    modo: modelo.unir_rangos(rango, RANGO_SGD)
+                    if self._samples[modo] > 0 else rango
+                    for modo, rango in self._rangos.items()
+                }
             _LOGGER.info("Modelo cargado desde storage: %s muestras", self._samples)
         else:
             self._weights = {
@@ -191,6 +200,8 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
             "samples": self._samples,
             "kalman": self._filtros,
             "rango": self._rangos,
+            # El rango ya cuenta con lo aprendido por SGD (ver async_load).
+            "rango_sgd": True,
         }
 
     def _guardar_luego(self) -> None:
@@ -424,7 +435,11 @@ class BombaCalorCoordinator(DataUpdateCoordinator):
             return
         self._filtros[modo], error = resultado
         self._weights[modo] = modelo.pesos(self._filtros[modo])
-        self._rangos[modo] = modelo.ampliar_rango(self._rangos.get(modo), t_agua, t_aire)
+        rango = self._rangos.get(modo)
+        if rango is None and self._samples[modo] > 0:
+            # Primera muestra con aire de un modo que ya aprendió por SGD.
+            rango = RANGO_SGD
+        self._rangos[modo] = modelo.ampliar_rango(rango, t_agua, t_aire)
         self._samples[modo] = min(self._samples[modo] + 1, 999999)
         self._last_trained[modo] = dt_util.utcnow()
         _LOGGER.debug(

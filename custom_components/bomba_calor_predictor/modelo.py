@@ -112,6 +112,14 @@ def ampliar_rango(rango: dict | None, t_agua: float, t_aire: float) -> dict:
     }
 
 
+def unir_rangos(a: dict, b: dict) -> dict:
+    """El rango que cubre los dos."""
+    return {
+        clave: [min(a[clave][0], b[clave][0]), max(a[clave][1], b[clave][1])]
+        for clave in ("t_agua", "t_aire")
+    }
+
+
 def estado_valido(estado: object) -> bool:
     """Un estado guardado que se pueda usar (por si el fichero se edita a mano)."""
     try:
